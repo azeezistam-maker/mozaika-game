@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mozaika o'yini — Drag & Snap</title>
+<style>
+  :root{--cols:6;--rows:4}
+  html,body{height:100%;margin:0;font-family:Inter,Arial,Helvetica,sans-serif;background:#111;color:#eee}
+  .wrap{display:flex;flex-direction:column;height:100%;gap:10px;padding:14px;box-sizing:border-box}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  h1{font-size:18px;margin:0}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:#2b6; border:none;padding:8px 12px;border-radius:8px;cursor:pointer}
+  .board{flex:1;display:grid;grid-template-columns:1fr 420px;gap:14px;align-items:start}
+  .stage{position:relative; background:linear-gradient(180deg,#222,#151515);border-radius:10px;padding:12px;overflow:hidden;min-height:420px}
+  .shadow{position:absolute;inset:12px;border-radius:6px;opacity:0.12;background-size:cover;background-position:center;filter:blur(6px) brightness(.6)}
+  .target-grid{position:relative;width:100%;height:100%;display:grid;grid-template-columns:repeat(var(--cols),1fr);grid-template-rows:repeat(var(--rows),1fr);gap:2px;pointer-events:none}
+  .cell{outline:1px dashed rgba(255,255,255,0.02);position:relative}
+  .palette{background:#0f0f0f;padding:12px;border-radius:10px;height:100%;overflow:auto}
+  .tiles{display:flex;flex-wrap:wrap;gap:8px;align-content:flex-start}
+  .tile{width:90px;height:60px;border-radius:6px;cursor:grab;user-select:none;touch-action:none;position:relative;border:1px solid rgba(255,255,255,0.05);box-shadow:0 6px 14px rgba(0,0,0,0.6)}
+  .tile img{width:100%;height:100%;object-fit:cover;border-radius:6px;display:block;pointer-events:none}
+  .dragging{position:absolute;z-index:9999;transform-origin:top left;cursor:grabbing;pointer-events:none}
+  .hud{display:flex;gap:8px;align-items:center}
+  .small{font-size:13px;color:#bbb}
+  .done-banner{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:28px;background:linear-gradient(0deg, rgba(0,0,0,0.55), rgba(0,0,0,0.2));backdrop-filter:blur(4px);color:#fff}
+  input[type=number]{width:64px;padding:6px;border-radius:6px;border:1px solid #222;background:#121212;color:#fff}
+  .footer{font-size:13px;color:#aaa;margin-top:6px}
+  @media (max-width:900px){.board{grid-template-columns:1fr} .palette{height:260px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Mozaika o'yini — rasm bo'laklarini joylashtiring</h1>
+    <div class="controls">
+      <label class="small">Ustun: <input id="cols" type="number" min="2" max="12" value="6"></label>
+      <label class="small">Qator: <input id="rows" type="number" min="2" max="8" value="4"></label>
+      <button id="loadBtn">Rasm yukla & boshlash</button>
+    </div>
+  </header>
+
+  <div class="board">
+    <div class="stage" id="stage">
+      <div id="shadow" class="shadow"></div>
+      <div id="targetGrid" class="target-grid"></div>
+      <div id="doneBanner" class="done-banner" style="display:none">Tabriklaymiz — mozaika to'ldi! ✅</div>
+    </div>
+
+    <aside class="palette">
+      <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px">
+        <input id="imageURL" type="text" placeholder="Rasm URL yoki bo'sh — namunaviy rasm qo'yiladi" style="flex:1;padding:8px;border-radius:8px;border:1px solid #222;background:#0b0b0b;color:#fff">
+        <button id="startSample">Namuna</button>
+      </div>
+      <div class="tiles" id="tiles"></div>
+      <div class="footer">Rasmni yuqoridagi maydonga joylab yoki URL kiriting. Mobilda ham ishlaydi — barmoq bilan ushlang va suring.</div>
+    </aside>
+  </div>
+</div>
+
+<script>
+/*
+  Mozaika o'yini (single-file)
+  - Kesim soni: cols x rows (CSS variables)
+  - Rasmni kesib, har bir bo'lak draggable elementga aylanadi
+  - Drag qilishda element cursor bilan yuradi, to'g'ri joyga yaqinlashsa snap
+  - JavaScript minimal, hamma narsa bitta faylda
+*/
+
+const stage = document.getElementById('stage');
+const shadow = document.getElementById('shadow');
+const tilesWrap = document.getElementById('tiles');
+const targetGrid = document.getElementById('targetGrid');
+const doneBanner = document.getElementById('doneBanner');
+const colsInput = document.getElementById('cols');
+const rowsInput = document.getElementById('rows');
+const loadBtn = document.getElementById('loadBtn');
+const imageURL = document.getElementById('imageURL');
+const startSample = document.getElementById('startSample');
+
+let cols = parseInt(colsInput.value), rows = parseInt(rowsInput.value);
+let pieces = []; // {img, index, placed, targetRect}
+let imgSrc = '';
+
+function setGridVars() {
+  document.documentElement.style.setProperty('--cols', cols);
+  document.documentElement.style.setProperty('--rows', rows);
+}
+
+colsInput.addEventListener('change', ()=>{cols = Math.max(2,Math.min(12,parseInt(colsInput.value)||6)); setGridVars();});
+rowsInput.addEventListener('change', ()=>{rows = Math.max(2,Math.min(8,parseInt(rowsInput.value)||4)); setGridVars();});
+
+startSample.addEventListener('click', ()=>{
+  // public domain sample image
+  imageURL.value = 'https://images.unsplash.com/photo-1503023345310-bd7c1de61c7d?w=1600&q=80&auto=format&fit=crop';
+});
+
+loadBtn.addEventListener('click', ()=>{ loadAndBuild(imageURL.value.trim() || null); });
+
+async function loadAndBuild(url=null){
+  imgSrc = url || 'https://images.unsplash.com/photo-1503023345310-bd7c1de61c7d?w=1600&q=80&auto=format&fit=crop';
+  cols = Math.max(2,Math.min(12,parseInt(colsInput.value)||6));
+  rows = Math.max(2,Math.min(8,parseInt(rowsInput.value)||4));
+  setGridVars();
+  doneBanner.style.display='none';
+  pieces = [];
+  tilesWrap.innerHTML='';
+  targetGrid.innerHTML='';
+  // load image
+  const img = await loadImage(imgSrc);
+  // set shadow background
+  shadow.style.backgroundImage = `url(${imgSrc})`;
+  // build target grid cells to calculate positions
+  buildTargetGrid(img);
+  // slice image to pieces (canvas)
+  createPiecesFromImage(img);
+  // shuffle pieces visually in palette
+  shuffleArray(pieces);
+  renderPalette();
+  computeTargetsPositions();
+}
+
+function loadImage(src){
+  return new Promise((res,rej)=>{
+    const i = new Image();
+    i.crossOrigin = 'anonymous';
+    i.onload = ()=>res(i);
+    i.onerror = ()=>rej(new Error('Rasm yuklashda xatolik'));
+    i.src = src;
+  });
+}
+
+function buildTargetGrid(image){
+  // ensure targetGrid size matches stage inner area
+  // set targetGrid cells
+  targetGrid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+  targetGrid.style.gridTemplateRows = `repeat(${rows}, 1fr)`;
+  for(let r=0;r<rows;r++){
+    for(let c=0;c<cols;c++){
+      const cell = document.createElement('div');
+      cell.className='cell';
+      cell.style.minHeight = '0';
+      targetGrid.appendChild(cell);
+    }
+  }
+  // make shadow size proportional to stage
+  // shadow will fill the stage with background-size:cover so it's okay
+}
+
+function createPiecesFromImage(image){
+  const iw = image.width, ih = image.height;
+  const pw = Math.floor(iw/cols), ph = Math.floor(ih/rows);
+  // create canvas for each piece
+  for(let r=0;r<rows;r++){
+    for(let c=0;c<cols;c++){
+      const canvas = document.createElement('canvas');
+      canvas.width = pw; canvas.height = ph;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, c*pw, r*ph, pw, ph, 0, 0, pw, ph);
+      const dataURL = canvas.toDataURL();
+      const index = r*cols + c;
+      pieces.push({index, r, c, src:dataURL, placed:false, targetRect:null});
+    }
+  }
+}
+
+function renderPalette(){
+  tilesWrap.innerHTML='';
+  pieces.forEach(p=>{
+    const el = document.createElement('div');
+    el.className='tile';
+    el.dataset.index = p.index;
+    const im = document.createElement('img');
+    im.src = p.src;
+    el.appendChild(im);
+    tilesWrap.appendChild(el);
+    // make draggable
+    makeDraggable(el, p);
+  });
+}
+
+function computeTargetsPositions(){
+  // compute absolute positions of each grid cell within stage
+  const cells = Array.from(targetGrid.children);
+  cells.forEach((cell, idx)=>{
+    const rect = cell.getBoundingClientRect();
+    // convert to stage local coordinates
+    const stageRect = stage.getBoundingClientRect();
+    const rel = {
+      left: rect.left - stageRect.left,
+      top: rect.top - stageRect.top,
+      width: rect.width,
+      height: rect.height
+    };
+    // cell index order matches pieces index (row-major)
+    // store in pieces array
+    if(pieces[idx]) pieces[idx].targetRect = rel;
+  });
+  // show faint grid overlay by setting shadow opacity depending on completion
+  updateShadowVisibility();
+}
+
+let activeDrag = null;
+
+function makeDraggable(dom, piece){
+  // place tile randomly inside palette with transform (we will move it when dragging)
+  dom.style.touchAction = 'none';
+  dom.addEventListener('pointerdown', startPointer);
+  function startPointer(e){
+    e.preventDefault();
+    const rect = dom.getBoundingClientRect();
+    const stageRect = stage.getBoundingClientRect();
+    const offsetX = e.clientX - rect.left;
+    const offsetY = e.clientY - rect.top;
+    // create dragging clone
+    const clone = dom.cloneNode(true);
+    clone.classList.add('dragging');
+    document.body.appendChild(clone);
+    clone.style.width = rect.width+'px';
+    clone.style.height = rect.height+'px';
+    moveAt(e.clientX, e.clientY);
+    activeDrag = {el:clone, piece, offsetX, offsetY, orig:dom};
+    dom.style.opacity = '0.3';
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+  function onMove(e){
+    if(!activeDrag) return;
+    moveAt(e.clientX, e.clientY);
+  }
+  function moveAt(clientX, clientY){
+    const sRect = stage.getBoundingClientRect();
+    const x = clientX - activeDrag.offsetX;
+    const y = clientY - activeDrag.offsetY;
+    activeDrag.el.style.left = x + 'px';
+    activeDrag.el.style.top = y + 'px';
+  }
+  function onUp(e){
+    if(!activeDrag) return;
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    // decide if dropped inside stage near target
+    const clientX = e.clientX, clientY = e.clientY;
+    const sRect = stage.getBoundingClientRect();
+    const inStage = clientX >= sRect.left && clientX <= sRect.right && clientY >= sRect.top && clientY <= sRect.bottom;
+    if(inStage){
+      // find nearest target cell to drop point
+      const stageX = clientX - sRect.left;
+      const stageY = clientY - sRect.top;
+      let best = null, bestDist = 1e9;
+      pieces.forEach(p=>{
+        if(!p.targetRect) return;
+        if(p.placed) return; // ignore already occupied targets
+        // distance to target center
+        const cx = p.targetRect.left + p.targetRect.width/2;
+        const cy = p.targetRect.top + p.targetRect.height/2;
+        const dx = stageX - cx, dy = stageY - cy;
+        const d = Math.hypot(dx,dy);
+        if(d < bestDist){bestDist=d;best=p;}
+      });
+      // choose threshold = diagonal of cell * 0.9
+      if(best && best.targetRect){
+        const diag = Math.hypot(best.targetRect.width, best.targetRect.height);
+        if(bestDist < diag * 0.9){
+          // place piece into best target
+          placePieceAtTarget(activeDrag.piece, best);
+          cleanupDrag();
+          return;
+        }
+      }
+    }
+    // otherwise return to palette (animate)
+    cleanupDrag(true);
+  }
+  function cleanupDrag(returnToOrigin=false){
+    // remove clone
+    if(activeDrag && activeDrag.el && activeDrag.el.parentNode) activeDrag.el.parentNode.removeChild(activeDrag.el);
+    if(activeDrag && activeDrag.orig) activeDrag.orig.style.opacity='1';
+    activeDrag=null;
+  }
+}
+
+function placePieceAtTarget(piece, targetPiece){
+  // If placed in correct target? We allow any piece to go to its correct target or wrong? 
+  // We will only accept the correct piece for each target (game-like). If wrong, we snap back.
+  if(piece.index === targetPiece.index){
+    // mark placed
+    piece.placed = true;
+    // create an absolute element inside stage at targetRect
+    const el = document.createElement('div');
+    el.className='tile';
+    el.style.position='absolute';
+    el.style.left = (targetPiece.targetRect.left + 2) + 'px';
+    el.style.top = (targetPiece.targetRect.top + 2) + 'px';
+    el.style.width = (targetPiece.targetRect.width - 4) + 'px';
+    el.style.height = (targetPiece.targetRect.height - 4) + 'px';
+    el.style.borderRadius='4px';
+    el.style.boxShadow='none';
+    el.style.border='1px solid rgba(255,255,255,0.03)';
+    const im = document.createElement('img');
+    im.src = piece.src;
+    im.style.width='100%';
+    im.style.height='100%';
+    im.style.objectFit='cover';
+    el.appendChild(im);
+    stage.appendChild(el);
+    // remove original from palette
+    const original = Array.from(tilesWrap.children).find(t=>parseInt(t.dataset.index)===piece.index);
+    if(original) original.remove();
+    updateShadowVisibility();
+    checkComplete();
+  } else {
+    // feedback: shake effect on stage
+    flashError();
+  }
+}
+
+function flashError(){
+  stage.animate([{transform:'translateX(0)'},{transform:'translateX(-6px)'},{transform:'translateX(6px)'},{transform:'translateX(0)'}],{duration:260,iterations:1});
+}
+
+function checkComplete(){
+  const allPlaced = pieces.every(p=>p.placed);
+  if(allPlaced){
+    doneBanner.style.display='flex';
+    shadow.style.transition='opacity 600ms';
+    shadow.style.opacity = '0.45';
+  }
+}
+
+function updateShadowVisibility(){
+  // set shadow opacity based on fraction placed
+  const placed = pieces.filter(p=>p.placed).length;
+  const frac = pieces.length ? placed / pieces.length : 0;
+  shadow.style.opacity = 0.12 + frac*0.6;
+}
+
+// utility
+function shuffleArray(a){ for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]} }
+
+// responsive: recompute target positions on resize
+window.addEventListener('resize', ()=>{ computeTargetsPositions(); });
+
+// initial demo auto-load sample on first open
+if(!window.__demoLoaded){
+  window.__demoLoaded = true;
+  imageURL.value = 'https://images.unsplash.com/photo-1503023345310-bd7c1de61c7d?w=1600&q=80&auto=format&fit=crop';
+  loadAndBuild(imageURL.value).catch(e=>console.error(e));
+}
+</script>
+</body>
+</html>
